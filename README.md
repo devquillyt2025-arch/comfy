@@ -1,36 +1,60 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Agent Core — Phase 1 ("The Brain")
 
-## Getting Started
+Foundational layer of a personal AI agent: the orchestration loop and persistent
+memory. No integrations yet — that's the point. Everything else plugs into the
+tool registry in [tools/registry.ts](tools/registry.ts).
 
-First, run the development server:
+## Stack
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+Next.js (App Router) + TypeScript, Supabase (Postgres + pgvector), Anthropic
+Claude (`claude-sonnet-5`) with native tool use, OpenAI `text-embedding-3-small`
+for embeddings. Deploys on Vercel.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Setup
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+1. **Supabase project** — create one, then run the migration in
+   [supabase/migrations/0001_init.sql](supabase/migrations/0001_init.sql) via
+   the SQL editor or `supabase db push`. It enables `pgvector`, creates
+   `memories`, `conversation_log`, `tool_calls_log`, and the `match_memories`
+   RPC used for cosine similarity search.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+2. **Environment variables** — copy `.env.local.example` to `.env.local` and
+   fill in:
 
-## Learn More
+   | Variable | Purpose |
+   |---|---|
+   | `ANTHROPIC_API_KEY` | Claude API access |
+   | `SUPABASE_URL` | Supabase project URL |
+   | `SUPABASE_SERVICE_ROLE_KEY` | Server-side Supabase access (never exposed to the client) |
+   | `AGENT_API_KEY` | Bearer token gating `/api/agent/*` — this is internet-facing |
+   | `OPENAI_API_KEY` | Embeddings (`text-embedding-3-small`) |
 
-To learn more about Next.js, take a look at the following resources:
+3. **Run it**
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+   ```bash
+   npm install
+   npm run dev
+   ```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+   Open [http://localhost:3000/agent](http://localhost:3000/agent), paste your
+   `AGENT_API_KEY` into the field top-right, and send a message.
 
-## Deploy on Vercel
+## How it fits together
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+- `lib/agent.ts` — `runAgentLoop(userMessage)`, the orchestrator. Retrieves
+  memory → calls Claude with the tool registry → executes any `tool_use`
+  blocks, logs them, feeds results back → loops (capped at 5 iterations) →
+  logs the exchange and returns the final text.
+- `lib/memory.ts` — `retrieveMemories` (automatic, per-turn) and `writeMemory`
+  (used by the `remember` tool).
+- `tools/registry.ts` — array of `{ name, description, input_schema, execute }`.
+  Adding a new tool (e.g. `check_whatsapp_unread`) is one new entry here; the
+  loop itself never changes.
+- `app/api/agent/chat/route.ts` — `POST { message }`, bearer-token gated.
+- `app/api/agent/memories/route.ts` — `GET`, debug listing, same gate.
+- `app/agent/page.tsx` — plain chat harness hitting the above.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## Deploy
+
+Push to Vercel, set the same environment variables there, and point the
+Supabase migration at your production project before first use.
