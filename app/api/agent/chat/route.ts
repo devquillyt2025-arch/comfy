@@ -9,14 +9,15 @@ export async function POST(req: Request) {
 
   const body = await req.json().catch(() => null);
   const message = body?.message;
+  const conversationId = typeof body?.conversationId === "string" ? body.conversationId : undefined;
 
   if (typeof message !== "string" || message.trim().length === 0) {
     return NextResponse.json({ error: "Body must include a non-empty 'message' string." }, { status: 400 });
   }
 
   try {
-    const response = await runAgentLoop(message);
-    return NextResponse.json({ response });
+    const result = await runAgentLoop(message, conversationId);
+    return NextResponse.json(result);
   } catch (err) {
     console.error("Agent loop failed:", err);
     return NextResponse.json({ error: "Agent loop failed." }, { status: 500 });

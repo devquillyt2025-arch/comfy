@@ -23,14 +23,44 @@ function buildSystemPrompt(memoryContext: string): string {
   return `${IDENTITY}\n\n${memorySection}`;
 }
 
-async function logConversation(role: "user" | "assistant" | "tool", content: unknown) {
-  const { error } = await supabase.from("conversation_log").insert({ role, content });
-  if (error) console.error("logConversation failed:", error.message);
-}
-
 async function logToolCall(tool_name: string, input: unknown, output: unknown) {
   const { error } = await supabase.from("tool_calls_log").insert({ tool_name, input, output });
   if (error) console.error("logToolCall failed:", error.message);
+}
+
+async function ensureConversation(conversationId: string | undefined, firstMessage: string): Promise<string> {
+  if (conversationId) return conversationId;
+
+  const title = firstMessage.length > 60 ? `${firstMessage.slice(0, 57)}...` : firstMessage;
+  const { data, error } = await supabase
+    .from("agent_conversations")
+    .insert({ title })
+    .select("id")
+    .single();
+
+  if (error) throw new Error(`Failed to create conversation: ${error.message}`);
+  return data.id as string;
+}
+
+async function saveMessage(
+  conversationId: string,
+  role: "user" | "assistant" | "error",
+  content: string,
+  usage?: { inputTokens: number; outputTokens: number }
+) {
+  const { error } = await supabase.from("agent_messages").insert({
+    conversation_id: conversationId,
+    role,
+    content,
+    input_tokens: usage?.inputTokens ?? null,
+    output_tokens: usage?.outputTokens ?? null,
+  });
+  if (error) console.error("saveMessage failed:", error.message);
+
+  await supabase
+    .from("agent_conversations")
+    .update({ updated_at: new Date().toISOString() })
+    .eq("id", conversationId);
 }
 
 const anthropicTools: Anthropic.Tool[] = tools.map((t) => ({
@@ -39,16 +69,30 @@ const anthropicTools: Anthropic.Tool[] = tools.map((t) => ({
   input_schema: t.input_schema as Anthropic.Tool.InputSchema,
 }));
 
-export async function runAgentLoop(userMessage: string): Promise<string> {
-  await logConversation("user", { text: userMessage });
+export interface AgentResult {
+  conversationId: string;
+  response: string;
+  usage: { inputTokens: number; outputTokens: number };
+}
 
-  const memories = await retrieveMemories(userMessage, 6);
+export async function runAgentLoop(userMessage: string, conversationId?: string): Promise<AgentResult> {
+  const convoId = await ensureConversation(conversationId, userMessage);
+  await saveMessage(convoId, "user", userMessage);
+
+  let memories: Awaited<ReturnType<typeof retrieveMemories>> = [];
+  try {
+    memories = await retrieveMemories(userMessage, 6);
+  } catch (err) {
+    console.error("retrieveMemories failed, continuing without memory context:", err);
+  }
   const memoryContext = memories.map((m) => `- ${m.content}`).join("\n");
   const system = buildSystemPrompt(memoryContext);
 
   const messages: Anthropic.MessageParam[] = [{ role: "user", content: userMessage }];
 
   let finalText = "I reached the maximum number of tool-use steps without a final answer.";
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
 
   for (let i = 0; i < MAX_ITERATIONS; i++) {
     const response = await anthropic.messages.create({
@@ -58,6 +102,9 @@ export async function runAgentLoop(userMessage: string): Promise<string> {
       messages,
       tools: anthropicTools,
     });
+
+    totalInputTokens += response.usage.input_tokens;
+    totalOutputTokens += response.usage.output_tokens;
 
     messages.push({ role: "assistant", content: response.content });
 
@@ -97,7 +144,8 @@ export async function runAgentLoop(userMessage: string): Promise<string> {
     messages.push({ role: "user", content: toolResults });
   }
 
-  await logConversation("assistant", { text: finalText });
+  const usage = { inputTokens: totalInputTokens, outputTokens: totalOutputTokens };
+  await saveMessage(convoId, "assistant", finalText, usage);
 
-  return finalText;
+  return { conversationId: convoId, response: finalText, usage };
 }
